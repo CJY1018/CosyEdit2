@@ -67,6 +67,19 @@ def cosyvoice2_example():
     for i, j in enumerate(cosyvoice.inference_zero_shot(text_generator(), '希望你以后能够做的比我还好呦。', './asset/zero_shot_prompt.wav', stream=False)):
         torchaudio.save('zero_shot_bistream_{}.wav'.format(i), j['tts_speech'], cosyvoice.sample_rate)
 
+def cosyedit2_example():
+
+    cosyedit = AutoModel(model_dir='pretrained_models/CosyEdit2', vocoder='bigvgan') # or hiftgan
+
+    old_transcript = '希望你以后能够做的比我还好呦。'
+    new_transcript = '你以后再接再厉，一定能够做的比我更好呦。'
+    prompt_speech_16k = './asset/zero_shot_prompt.wav'
+    output_path = 'output.wav'
+
+    # same interface for both zero_shot TTS and speech editing
+    for _, j in enumerate(cosyedit.inference_edit(old_transcript, new_transcript, prompt_speech_16k, stream=False)):
+        torchaudio.save(output_path, j['tts_speech'], cosyedit.sample_rate)
+
 
 def cosyvoice3_example():
     """ CosyVoice3 Usage, check https://funaudiollm.github.io/cosyvoice3/ for more details
@@ -105,7 +118,9 @@ def cosyvoice3_example():
 def main():
     # cosyvoice_example()
     # cosyvoice2_example()
-    cosyvoice3_example()
+    # cosyvoice3_example()
+
+    cosyedit2_example()
 
 
 if __name__ == '__main__':

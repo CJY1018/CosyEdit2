@@ -20,6 +20,7 @@ from modelscope import snapshot_download
 import torch
 from cosyvoice.cli.frontend import CosyVoiceFrontEnd
 from cosyvoice.cli.model import CosyVoiceModel, CosyVoice2Model, CosyVoice3Model
+from cosyvoice.bigvgan.generator import BigVGANVocoder
 from cosyvoice.utils.file_utils import logging
 from cosyvoice.utils.class_utils import get_model_type
 
@@ -138,7 +139,8 @@ class CosyVoice:
 
 class CosyVoice2(CosyVoice):
 
-    def __init__(self, model_dir, load_jit=False, load_trt=False, load_vllm=False, fp16=False, trt_concurrent=1):
+    def __init__(self, model_dir, load_jit=False, load_trt=False, load_vllm=False, fp16=False, trt_concurrent=1,
+                 vocoder=None, bigvgan_config_path=None, bigvgan_model_path=None):
         self.model_dir = model_dir
         self.fp16 = fp16
         if not os.path.exists(model_dir):
@@ -159,10 +161,23 @@ class CosyVoice2(CosyVoice):
         if torch.cuda.is_available() is False and (load_jit is True or load_trt is True or load_vllm is True or fp16 is True):
             load_jit, load_trt, load_vllm, fp16 = False, False, False, False
             logging.warning('no cuda device, set load_jit/load_trt/load_vllm/fp16 to False')
-        self.model = CosyVoice2Model(configs['llm'], configs['flow'], configs['hift'], fp16)
+        if vocoder is None:
+            vocoder = 'hifigan'
+            logging.info('Default use hifigan vocoder since no vocoder specified')
+        if vocoder == 'bigvgan':
+            bigvgan_config_path = str(bigvgan_config_path or os.path.join(model_dir, 'config.json'))
+            bigvgan_model_path = str(bigvgan_model_path or os.path.join(model_dir, 'bigvgan_generator.pt'))
+            vocoder_model = BigVGANVocoder(bigvgan_config_path)
+            vocoder_ckpt = bigvgan_model_path
+            logging.info('Use BigVGAN vocoder from {}'.format(bigvgan_model_path))
+        else:
+            vocoder_model = configs['hift']
+            vocoder_ckpt = '{}/hift.pt'.format(model_dir)
+            logging.info('Use HiFiGAN vocoder from {}'.format(vocoder_ckpt))
+        self.model = CosyVoice2Model(configs['llm'], configs['flow'], vocoder_model, fp16)
         self.model.load('{}/llm.pt'.format(model_dir),
                         '{}/flow.pt'.format(model_dir),
-                        '{}/hift.pt'.format(model_dir))
+                        vocoder_ckpt)
         if load_vllm:
             self.model.load_vllm('{}/vllm'.format(model_dir))
         if load_jit:
@@ -180,6 +195,18 @@ class CosyVoice2(CosyVoice):
             start_time = time.time()
             logging.info('synthesis text {}'.format(i))
             for model_output in self.model.tts(**model_input, stream=stream, speed=speed):
+                speech_len = model_output['tts_speech'].shape[1] / self.sample_rate
+                logging.info('yield speech len {}, rtf {}'.format(speech_len, (time.time() - start_time) / speech_len))
+                yield model_output
+                start_time = time.time()
+
+    def inference_edit(self, orgin_text, target_text, orgin_speech, zero_shot_spk_id='', stream=False, speed=1.0, text_frontend=True):
+        orgin_text = self.frontend.text_normalize(orgin_text, split=False, text_frontend=text_frontend)
+        for i in tqdm([self.frontend.text_normalize(target_text, split=False, text_frontend=text_frontend)]):
+            model_input = self.frontend.frontend_edit(i, orgin_text, orgin_speech, self.sample_rate, zero_shot_spk_id)
+            start_time = time.time()
+            logging.info('original text: {}, target text: {}'.format(orgin_text, i))
+            for model_output in self.model.edit(**model_input, stream=stream, speed=speed):
                 speech_len = model_output['tts_speech'].shape[1] / self.sample_rate
                 logging.info('yield speech len {}, rtf {}'.format(speech_len, (time.time() - start_time) / speech_len))
                 yield model_output
@@ -226,13 +253,33 @@ class CosyVoice3(CosyVoice2):
 
 
 def AutoModel(**kwargs):
+    alias_dict = {'hift': 'hifigan', 'hiftgan': 'hifigan', 'hifigan': 'hifigan', 'bigvgan': 'bigvgan'}
+    raw_vocoder = kwargs.pop('vocoder', None)
+    if raw_vocoder is None:
+        vocoder = None
+    else:
+        raw_vocoder = raw_vocoder.lower()
+        if raw_vocoder in alias_dict:
+            vocoder = alias_dict[raw_vocoder]
+        else:
+            raise ValueError('unsupported vocoder {}, available options are hifigan and bigvgan'.format(raw_vocoder))
+    bigvgan_config_path = kwargs.pop('bigvgan_config_path', None)
+    bigvgan_model_path = kwargs.pop('bigvgan_model_path', None)
+
     if not os.path.exists(kwargs['model_dir']):
         kwargs['model_dir'] = snapshot_download(kwargs['model_dir'])
     if os.path.exists('{}/cosyvoice.yaml'.format(kwargs['model_dir'])):
+        if vocoder not in (None, 'hifigan'):
+            raise ValueError('BigVGAN vocoder is only supported for CosyVoice2 models')
         return CosyVoice(**kwargs)
     elif os.path.exists('{}/cosyvoice2.yaml'.format(kwargs['model_dir'])):
-        return CosyVoice2(**kwargs)
+        return CosyVoice2(vocoder=vocoder,
+                          bigvgan_config_path=bigvgan_config_path,
+                          bigvgan_model_path=bigvgan_model_path,
+                          **kwargs)
     elif os.path.exists('{}/cosyvoice3.yaml'.format(kwargs['model_dir'])):
+        if vocoder not in (None, 'hifigan'):
+            raise ValueError('BigVGAN vocoder is only supported for CosyVoice2 models')
         return CosyVoice3(**kwargs)
     else:
         raise TypeError('No valid model type found!')
